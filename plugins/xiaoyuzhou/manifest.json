@@ -1,6 +1,6 @@
 {
   "id": "xiaoyuzhou",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "apiVersion": 2,
   "name": "MyXiaoyuzhou",
   "label": "小宇宙",
@@ -55,7 +55,8 @@
     "interact",
     "play_progress",
     "qr_login",
-    "cookie_auth"
+    "cookie_auth",
+    "settings"
   ],
   "channels": [
     {
@@ -143,15 +144,18 @@
     },
     {
       "id": "history",
-      "title": "听过与收藏",
+      "title": "我的收听",
       "kind": "grid",
       "filters": [
         {
           "key": "tab",
           "label": "栏目",
           "options": [
+            { "value": "playlist", "label": "待听队列" },
             { "value": "played", "label": "最近收听" },
-            { "value": "favorite", "label": "我的收藏" }
+            { "value": "favorite", "label": "我的收藏" },
+            { "value": "finished", "label": "已听完" },
+            { "value": "purchased", "label": "已购节目" }
           ]
         }
       ]

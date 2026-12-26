@@ -52,6 +52,20 @@ export interface XyzUser {
   relation?: string;
 }
 
+export interface XyzUserStats {
+  followerCount?: number;
+  followingCount?: number;
+  subscriptionCount?: number;
+  totalPlayedSeconds?: number;
+  [k: string]: any;
+}
+
+export interface XyzPlaylistPullResult {
+  list: string[];
+  sha?: string;
+  lastModified?: string;
+}
+
 export interface XyzPodcast {
   pid: string;
   type?: string;
@@ -1277,7 +1291,7 @@ export async function fetchPlayedEpisodes(
   limit?: number,
 ): Promise<XyzListResult<XyzEpisode>> {
   const lmk = normalizeLoadMoreKey(loadMoreKey);
-  const res = await apiRequest<any>("POST", "/v1/episode-played/list", {
+  const res = await apiRequest<any>("POST", "/v1/episode-played/list-history", {
     limit: limit || 25,
     loadMoreKey: lmk,
   });
@@ -1294,6 +1308,63 @@ export async function fetchFavoriteEpisodes(
     loadMoreKey: lmk,
   });
   return toListResult<XyzEpisode>(res);
+}
+
+export async function fetchFinishedEpisodes(
+  loadMoreKey?: unknown,
+  limit?: number,
+): Promise<XyzListResult<XyzEpisode>> {
+  const lmk = normalizeLoadMoreKey(loadMoreKey);
+  const res = await apiRequest<any>(
+    "POST",
+    "/v1/episode-finished/list-history",
+    {
+      limit: limit || 25,
+      loadMoreKey: lmk,
+    },
+  );
+  return toListResult<XyzEpisode>(res);
+}
+
+export async function fetchPurchasedAssets(
+  loadMoreKey?: unknown,
+): Promise<XyzListResult<any>> {
+  const lmk = normalizeLoadMoreKey(loadMoreKey);
+  const res = await apiRequest<any>("POST", "/v1/asset/list", {
+    loadMoreKey: lmk,
+  });
+  return toListResult<any>(res);
+}
+
+export async function fetchPlaylistPull(): Promise<XyzPlaylistPullResult> {
+  const res = await apiRequest<any>("POST", "/v1/playlist/pull", {});
+  const payload =
+    res?.data && typeof res.data === "object" && !Array.isArray(res.data)
+      ? res.data
+      : res && typeof res === "object"
+        ? res
+        : {};
+  const rawList = Array.isArray(payload.list)
+    ? payload.list
+    : Array.isArray(res?.data)
+      ? res.data
+      : [];
+  const list: string[] = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const item = rawList[i];
+    if (typeof item === "string") {
+      const s = item.trim();
+      if (s) list.push(s);
+    }
+  }
+  const out: XyzPlaylistPullResult = { list };
+  if (typeof payload.sha === "string" && payload.sha.trim()) {
+    out.sha = payload.sha.trim();
+  }
+  if (typeof payload.lastModified === "string" && payload.lastModified.trim()) {
+    out.lastModified = payload.lastModified.trim();
+  }
+  return out;
 }
 
 // ---------- Search & Suggest ----------
@@ -1455,6 +1526,78 @@ export async function fetchEpisode(eid: string): Promise<XyzEpisode> {
     "/v1/episode/get?eid=" + encodeURIComponent(eid),
   );
   return (res?.data ?? res) as XyzEpisode;
+}
+
+export async function fetchEpisodesByIds(eids: string[]): Promise<XyzEpisode[]> {
+  if (!Array.isArray(eids) || eids.length === 0) return [];
+  const clean: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < eids.length; i++) {
+    const id = String(eids[i] || "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    clean.push(id);
+  }
+  if (clean.length === 0) return [];
+
+  const BATCH_SIZE = 50;
+  const byId = new Map<string, XyzEpisode>();
+  const extras: XyzEpisode[] = [];
+  const seenExtras = new Set<string>();
+
+  for (let i = 0; i < clean.length; i += BATCH_SIZE) {
+    const chunk = clean.slice(i, i + BATCH_SIZE);
+    const res = await apiRequest<any>("POST", "/v1/episode/list-by-ids", {
+      eids: chunk,
+    });
+    const items = Array.isArray(res?.data)
+      ? res.data
+      : Array.isArray(res?.data?.items)
+        ? res.data.items
+        : Array.isArray(res?.data?.episodes)
+          ? res.data.episodes
+          : Array.isArray(res?.items)
+            ? res.items
+            : Array.isArray(res)
+              ? res
+              : [];
+    for (let j = 0; j < items.length; j++) {
+      const rawItem = items[j];
+      if (!rawItem || typeof rawItem !== "object") continue;
+      const ep = (
+        rawItem.eid
+          ? rawItem
+          : rawItem.episode &&
+              typeof rawItem.episode === "object" &&
+              rawItem.episode.eid
+            ? rawItem.episode
+            : rawItem
+      ) as XyzEpisode;
+      const eid = String(ep?.eid || "").trim();
+      if (eid && seen.has(eid)) {
+        if (!byId.has(eid)) {
+          byId.set(eid, ep);
+        }
+      } else if (eid) {
+        if (!seenExtras.has(eid)) {
+          seenExtras.add(eid);
+          extras.push(ep);
+        }
+      } else {
+        extras.push(ep);
+      }
+    }
+  }
+
+  const ordered: XyzEpisode[] = [];
+  for (let i = 0; i < clean.length; i++) {
+    const ep = byId.get(clean[i]);
+    if (ep) ordered.push(ep);
+  }
+  for (let i = 0; i < extras.length; i++) {
+    ordered.push(extras[i]);
+  }
+  return ordered;
 }
 
 export async function fetchPodcastEpisodes(
@@ -1762,6 +1905,66 @@ export async function updateEpisodeLike(
   await apiRequest<any>("POST", "/v1/like/update", {
     target: { type: "EPISODE", id: eid },
     liked: Boolean(liked),
+  });
+}
+
+export async function updateCommentLike(
+  commentId: string,
+  liked: boolean,
+): Promise<void> {
+  await apiRequest<any>("POST", "/v1/like/update", {
+    target: { type: "COMMENT", id: commentId },
+    liked: Boolean(liked),
+  });
+}
+
+// ---------- Listener Profiles & Relations ----------
+
+export async function fetchUserProfile(uid: string): Promise<XyzUser> {
+  const res = await apiRequest<any>(
+    "GET",
+    "/v1/profile/get?uid=" + encodeURIComponent(uid),
+  );
+  const payload = res?.data ?? res;
+  if (
+    payload &&
+    typeof payload === "object" &&
+    !payload.uid &&
+    payload.user &&
+    typeof payload.user === "object"
+  ) {
+    return payload.user as XyzUser;
+  }
+  return payload as XyzUser;
+}
+
+export async function fetchUserStats(uid: string): Promise<XyzUserStats> {
+  const res = await apiRequest<any>(
+    "GET",
+    "/v1/user-stats/get?uid=" + encodeURIComponent(uid),
+  );
+  return (res?.data ?? res) as XyzUserStats;
+}
+
+export async function fetchUserPicks(
+  uid: string,
+  loadMoreKey?: unknown,
+): Promise<XyzListResult<any>> {
+  const lmk = normalizeLoadMoreKey(loadMoreKey);
+  const res = await apiRequest<any>("POST", "/v1/pick/list-history", {
+    uid,
+    loadMoreKey: lmk,
+  });
+  return toListResult<any>(res);
+}
+
+export async function updateUserRelation(
+  uid: string,
+  following: boolean,
+): Promise<void> {
+  await apiRequest<any>("POST", "/v1/user-relation/update", {
+    uid,
+    relation: following ? "FOLLOWING" : "STRANGE",
   });
 }
 

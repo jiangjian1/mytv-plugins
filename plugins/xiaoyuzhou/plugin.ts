@@ -2,7 +2,7 @@
 // 实现 MyDouyin 插件契约：homeFeed / browseCatalog / suggest / detail / episodes /
 // resolveEpisode / resolvePlayable / comments / postComment / interact /
 // reportPlayProgress / userProfile / authStatus / importCookie / logout /
-// qrStart / qrPoll。
+// qrStart / qrPoll / settingsSchema / callAction。
 
 import type {
   XyzAuthState,
@@ -11,11 +11,13 @@ import type {
   XyzEpisode,
   XyzPicture,
   XyzPlaybackProgress,
+  XyzPlaylistPullResult,
   XyzPodcast,
   XyzQRCreateResult,
   XyzQRPollResult,
   XyzTopList,
   XyzUser,
+  XyzUserStats,
 } from "./api";
 
 import {
@@ -31,19 +33,26 @@ import {
   fetchDiscoveryFeed,
   fetchEditorPick,
   fetchEpisode,
+  fetchEpisodesByIds,
   fetchEpisodeVideoPlayback,
   fetchFavoriteEpisodes,
+  fetchFinishedEpisodes,
   fetchInbox,
   fetchPlaybackProgress,
   fetchPlayedEpisodes,
+  fetchPlaylistPull,
   fetchPodcast,
   fetchPodcastEpisodes,
   fetchPrimaryComments,
   fetchPrivateMedia,
+  fetchPurchasedAssets,
   fetchRelatedEpisodes,
   fetchSubscriptions,
   fetchTopListDetail,
   fetchTopLists,
+  fetchUserPicks,
+  fetchUserProfile,
+  fetchUserStats,
   fetchWebEpisode,
   fetchWebPodcast,
   formatDuration,
@@ -61,10 +70,10 @@ import {
   searchPreset,
   searchSuggest,
   stripShownotesHtml,
-  updateEpisodeLike,
   updateFavorite,
   updatePlaybackProgress,
   updateSubscription,
+  updateUserRelation,
 } from "./api";
 
 declare const host: {
@@ -271,10 +280,50 @@ interface UserProfile {
   name: string;
   avatar?: string;
   avatar_square?: boolean;
+  location?: string;
   desc?: string;
+  follows?: number;
   fans?: number;
   posts?: number;
   following?: boolean;
+}
+
+interface FilterOption {
+  value: string;
+  label: string;
+}
+
+interface SettingField {
+  key: string;
+  kind: string;
+  label: string;
+  description?: string;
+  placeholder?: string;
+  value?: string;
+  bool_value?: boolean;
+  options?: FilterOption[];
+  action_id?: string;
+  button_label?: string;
+}
+
+interface SettingsSection {
+  id?: string;
+  title: string;
+  description?: string;
+  fields: SettingField[];
+}
+
+interface SettingsSchema {
+  title?: string;
+  status?: string;
+  status_tone?: string;
+  sections: SettingsSection[];
+}
+
+interface ActionResult {
+  message?: string;
+  reload?: boolean;
+  schema?: SettingsSchema;
 }
 
 interface AuthInfo {
@@ -306,6 +355,17 @@ const DEFAULT_TOPLIST_CATEGORY = "HOT_EPISODES_IN_24_HOURS";
 const DEFAULT_CATEGORY_ID = "63c76a8924b1622727bd321b";
 const MAX_CACHE_ENTRIES = 200;
 const EPOCH_KV_KEY = "__xyz_cache_epoch";
+const KV_PREF_COMMENT_ORDER = "xyz:pref:comment_order";
+const KV_PREF_SHOW_AI_SUMMARY = "xyz:pref:show_ai_summary";
+const KV_PREF_PREFER_VIDEO = "xyz:pref:prefer_video";
+
+type CommentOrder = "HOT" | "TIME" | "TIMESTAMP";
+
+const COMMENT_ORDER_LABELS: Record<CommentOrder, string> = {
+  HOT: "最热评论",
+  TIME: "最新评论",
+  TIMESTAMP: "时间点评论",
+};
 
 const TOPLIST_LABELS: Record<string, string> = {
   HOT_EPISODES_IN_24_HOURS: "最热榜",
@@ -318,6 +378,7 @@ const TOPLIST_LABELS: Record<string, string> = {
 const episodeCache = new Map<string, XyzEpisode>();
 const podcastCache = new Map<string, XyzPodcast>();
 const cursorStore = new Map<string, string>();
+let playlistEidsCache: string[] = [];
 let localCacheEpoch = "";
 
 function syncCacheEpoch(): void {
@@ -327,6 +388,7 @@ function syncCacheEpoch(): void {
     episodeCache.clear();
     podcastCache.clear();
     cursorStore.clear();
+    playlistEidsCache = [];
     localCacheEpoch = epoch;
   }
 }
@@ -335,6 +397,7 @@ function clearCaches(): void {
   episodeCache.clear();
   podcastCache.clear();
   cursorStore.clear();
+  playlistEidsCache = [];
   if (typeof host !== "undefined") {
     const nextEpoch =
       typeof host.randomHex === "function" ? host.randomHex(8) : String(Date.now());
@@ -608,41 +671,95 @@ function extractPaged<T = any>(res: any): { items: T[]; loadMoreKey: unknown } {
   return { items: items as T[], loadMoreKey };
 }
 
+function kvRead(key: string): string {
+  if (typeof host === "undefined" || typeof host.kvGet !== "function") return "";
+  try {
+    return str(host.kvGet(key));
+  } catch {
+    return "";
+  }
+}
+
+function kvWrite(key: string, val: string): void {
+  if (typeof host === "undefined" || typeof host.kvSet !== "function") return;
+  try {
+    host.kvSet(key, val);
+  } catch {
+    // ignore
+  }
+}
+
+function normalizeCommentOrder(raw: unknown): CommentOrder {
+  const v = str(raw).toUpperCase();
+  if (v === "TIME" || v === "TIMESTAMP" || v === "HOT") return v;
+  return "HOT";
+}
+
+function getCommentOrder(): CommentOrder {
+  return normalizeCommentOrder(kvRead(KV_PREF_COMMENT_ORDER));
+}
+
+function setCommentOrder(order: CommentOrder): void {
+  kvWrite(KV_PREF_COMMENT_ORDER, order);
+}
+
+function parseBoolPayload(val: unknown): boolean {
+  if (typeof val === "boolean") return val;
+  const s = str(val).toLowerCase();
+  return s === "true" || s === "1" || s === "yes" || s === "on";
+}
+
+function getShowAISummary(): boolean {
+  const raw = kvRead(KV_PREF_SHOW_AI_SUMMARY);
+  if (!raw) return true;
+  return raw !== "0" && raw.toLowerCase() !== "false";
+}
+
+function setShowAISummary(on: boolean): void {
+  kvWrite(KV_PREF_SHOW_AI_SUMMARY, on ? "1" : "0");
+}
+
+function getPreferVideo(): boolean {
+  const raw = kvRead(KV_PREF_PREFER_VIDEO);
+  if (!raw) return false;
+  return raw === "1" || raw.toLowerCase() === "true";
+}
+
+function setPreferVideo(on: boolean): void {
+  kvWrite(KV_PREF_PREFER_VIDEO, on ? "1" : "0");
+}
+
 function unwrapEpisode(raw: any): XyzEpisode | null {
   if (!raw || typeof raw !== "object") return null;
-  const candidate =
-    str(raw.eid)
-      ? raw
-      : raw.episode && typeof raw.episode === "object"
-        ? raw.episode
-        : raw.item && typeof raw.item === "object" && str(raw.item.eid)
-          ? raw.item
-          : raw.data && typeof raw.data === "object" && str(raw.data.eid)
-            ? raw.data
-            : null;
-  if (!candidate || !str(candidate.eid)) return null;
-  return candidate as XyzEpisode;
+  if (str(raw.eid)) return raw as XyzEpisode;
+  const nested = [raw.episode, raw.target, raw.item, raw.data];
+  for (const cand of nested) {
+    if (!cand || typeof cand !== "object") continue;
+    if (str(cand.eid)) return cand as XyzEpisode;
+    if (cand.episode && typeof cand.episode === "object" && str(cand.episode.eid)) {
+      return cand.episode as XyzEpisode;
+    }
+  }
+  return null;
 }
 
 function unwrapPodcast(raw: any): XyzPodcast | null {
   if (!raw || typeof raw !== "object") return null;
-  const candidate =
-    str(raw.pid) && !str(raw.eid)
-      ? raw
-      : raw.podcast && typeof raw.podcast === "object" && str(raw.podcast.pid)
-        ? raw.podcast
-        : raw.item && typeof raw.item === "object" && str(raw.item.pid) && !str(raw.item.eid)
-          ? raw.item
-          : raw.data && typeof raw.data === "object" && str(raw.data.pid)
-            ? raw.data
-            : null;
-  if (!candidate || !str(candidate.pid)) return null;
-  return candidate as XyzPodcast;
+  if (str(raw.pid) && !str(raw.eid)) return raw as XyzPodcast;
+  const nested = [raw.podcast, raw.target, raw.item, raw.data];
+  for (const cand of nested) {
+    if (!cand || typeof cand !== "object") continue;
+    if (str(cand.pid) && !str(cand.eid)) return cand as XyzPodcast;
+    if (cand.podcast && typeof cand.podcast === "object" && str(cand.podcast.pid)) {
+      return cand.podcast as XyzPodcast;
+    }
+  }
+  return null;
 }
 
 // ---------- Target ID & URL Parsing ----------
 
-type ParsedTargetKind = "ep" | "pod" | "bare";
+type ParsedTargetKind = "ep" | "pod" | "usr" | "bare";
 
 interface ParsedTarget {
   kind: ParsedTargetKind;
@@ -661,6 +778,9 @@ function parseTargetId(raw: string): ParsedTarget {
   m = /xiaoyuzhoufm\.com\/podcast\/([^/?#\s]+)/i.exec(text);
   if (m) return { kind: "pod", id: m[1] };
 
+  m = /xiaoyuzhoufm\.com\/user\/([^/?#\s]+)/i.exec(text);
+  if (m) return { kind: "usr", id: m[1] };
+
   if (/xiaoyuzhoufm\.com/i.test(text)) {
     try {
       const u = new URL(text.startsWith("http") ? text : "https://" + text);
@@ -668,6 +788,8 @@ function parseTargetId(raw: string): ParsedTarget {
       if (qEid) return { kind: "ep", id: qEid };
       const qPid = str(u.searchParams.get("pid"));
       if (qPid) return { kind: "pod", id: qPid };
+      const qUid = str(u.searchParams.get("uid"));
+      if (qUid) return { kind: "usr", id: qUid };
       const qId = str(u.searchParams.get("id"));
       if (qId) return parseTargetId(qId);
     } catch {
@@ -676,11 +798,17 @@ function parseTargetId(raw: string): ParsedTarget {
   }
 
   // Prefixed IDs
+  m = /^user:usr:([^:]+)(?::.*)?$/i.exec(text);
+  if (m) return { kind: "usr", id: m[1] };
+
   m = /^user:pod:([^:]+)(?::.*)?$/i.exec(text);
   if (m) return { kind: "pod", id: m[1] };
 
   m = /^user:([^:]+)(?::.*)?$/i.exec(text);
   if (m) return { kind: "pod", id: m[1] };
+
+  m = /^usr:([^:]+)(?::.*)?$/i.exec(text);
+  if (m) return { kind: "usr", id: m[1] };
 
   m = /^ep:([^:]+)(?::([^:]+))?$/i.exec(text);
   if (m) return { kind: "ep", id: m[1], pid: str(m[2]) || undefined };
@@ -1205,6 +1333,26 @@ async function browsePodcastEpisodesList(
   };
 }
 
+async function browseListenerPicks(uid: string, page: number): Promise<BrowsePage> {
+  requireSignedIn();
+  if (!uid) return { cards: [], page, has_more: false, card_aspect: "1:1" };
+  const scope = "usr_picks:" + uid;
+  const loadMoreKey = page > 1 ? getStoredCursor(scope + ":" + page) : undefined;
+  if (page > 1 && !hasLoadMoreKey(loadMoreKey)) {
+    return { cards: [], page, has_more: false, card_aspect: "1:1" };
+  }
+  try {
+    const res = await fetchUserPicks(uid, loadMoreKey);
+    const paged = extractPaged(res);
+    const cards = extractEpisodeCardsFromAny(paged.items);
+    const hasMore = hasLoadMoreKey(paged.loadMoreKey) && cards.length > 0;
+    if (hasMore) setStoredCursor(scope + ":" + (page + 1), paged.loadMoreKey);
+    return { cards, page, has_more: hasMore, card_aspect: "1:1" };
+  } catch (err) {
+    throw wrapAuthError(err);
+  }
+}
+
 export async function browseCatalog(q: BrowseQuery): Promise<BrowsePage> {
   const page = Math.max(1, Math.trunc(num(q?.page) || 1));
   const limit = Math.max(1, Math.min(50, Math.trunc(num(q?.limit) || 25)));
@@ -1212,10 +1360,13 @@ export async function browseCatalog(q: BrowseQuery): Promise<BrowsePage> {
   const list = str(filters.list);
   const query = str(q?.query);
 
-  // 1. Explicit list targets ("user:<pid>:<token>", "pod:<pid>", "toplist:<cat>", "cat:<id>")
+  // 1. Explicit list targets ("user:usr:<uid>", "user:pod:<pid>", "pod:<pid>", "toplist:<cat>", "cat:<id>")
   if (list) {
-    if (list.startsWith("user:") || list.startsWith("pod:")) {
+    if (list.startsWith("user:") || list.startsWith("pod:") || list.startsWith("usr:")) {
       const parsed = parseTargetId(list);
+      if (parsed.kind === "usr") {
+        return browseListenerPicks(parsed.id, page);
+      }
       return browsePodcastEpisodesList(parsed.id, page, limit);
     }
     if (list.startsWith("toplist:")) {
@@ -1367,7 +1518,107 @@ export async function browseCatalog(q: BrowseQuery): Promise<BrowsePage> {
     }
 
     if (channel === "history") {
-      const tab = str(filters.tab).toLowerCase();
+      const tab = str(filters.tab).toLowerCase() || "played";
+
+      if (tab === "playlist") {
+        syncCacheEpoch();
+        if (page === 1) {
+          const pulled: XyzPlaylistPullResult = await fetchPlaylistPull();
+          const rawList = Array.isArray(pulled?.list) ? pulled.list : [];
+          const eids: string[] = [];
+          const seen = new Set<string>();
+          for (const id of rawList) {
+            const clean = str(id);
+            if (clean && !seen.has(clean)) {
+              seen.add(clean);
+              eids.push(clean);
+            }
+          }
+          playlistEidsCache = eids;
+          hostCacheSet("xyz_playlist_eids", JSON.stringify(eids));
+        } else if (playlistEidsCache.length === 0) {
+          const rawCached = hostCacheGet("xyz_playlist_eids");
+          if (rawCached) {
+            try {
+              const parsed = JSON.parse(rawCached);
+              if (Array.isArray(parsed)) {
+                playlistEidsCache = parsed.map((x) => str(x)).filter(Boolean);
+              }
+            } catch {
+              // ignore corrupt cache
+            }
+          }
+        }
+        const start = (page - 1) * limit;
+        const slice = playlistEidsCache.slice(start, start + limit);
+        if (slice.length === 0) {
+          return { cards: [], page, has_more: false, card_aspect: "1:1" };
+        }
+        const eps = await fetchEpisodesByIds(slice);
+        const cards = extractEpisodeCardsFromAny(Array.isArray(eps) ? eps : []);
+        return {
+          cards,
+          page,
+          has_more: page * limit < playlistEidsCache.length,
+          card_aspect: "1:1",
+        };
+      }
+
+      if (tab === "finished") {
+        const scope = "history:finished";
+        const loadMoreKey = page > 1 ? getStoredCursor(scope + ":" + page) : undefined;
+        if (page > 1 && !hasLoadMoreKey(loadMoreKey)) {
+          return { cards: [], page, has_more: false, card_aspect: "1:1" };
+        }
+        const res = await fetchFinishedEpisodes(loadMoreKey, limit);
+        const paged = extractPaged(res);
+        const cards = extractEpisodeCardsFromAny(paged.items);
+        const hasMore = hasLoadMoreKey(paged.loadMoreKey) && cards.length > 0;
+        if (hasMore) setStoredCursor(scope + ":" + (page + 1), paged.loadMoreKey);
+        return { cards, page, has_more: hasMore, card_aspect: "1:1" };
+      }
+
+      if (tab === "purchased") {
+        const scope = "history:purchased";
+        const loadMoreKey = page > 1 ? getStoredCursor(scope + ":" + page) : undefined;
+        if (page > 1 && !hasLoadMoreKey(loadMoreKey)) {
+          return { cards: [], page, has_more: false, card_aspect: "1:1" };
+        }
+        const res = await fetchPurchasedAssets(loadMoreKey);
+        const paged = extractPaged(res);
+        const cards: CatalogCard[] = [];
+        for (const item of paged.items) {
+          if (!item || typeof item !== "object") continue;
+          const anyItem = item as any;
+          const itemType = str(anyItem.type || anyItem.assetType || anyItem.targetType).toUpperCase();
+          if (itemType === "PODCAST" || itemType.includes("PODCAST")) {
+            const pod = unwrapPodcast(anyItem.podcast || anyItem.target || anyItem);
+            if (pod) {
+              cards.push(podcastToCard(pod));
+              continue;
+            }
+          }
+          if (itemType === "EPISODE" || itemType.includes("EPISODE")) {
+            const ep = unwrapEpisode(anyItem.episode || anyItem.target || anyItem);
+            if (ep) {
+              cards.push(episodeToCard(ep));
+              continue;
+            }
+          }
+          const ep = unwrapEpisode(anyItem.episode || anyItem.target || anyItem);
+          if (ep) {
+            cards.push(episodeToCard(ep));
+          } else {
+            const pod = unwrapPodcast(anyItem.podcast || anyItem.target || anyItem);
+            if (pod) cards.push(podcastToCard(pod));
+          }
+        }
+        const deduped = deduplicateCards(cards);
+        const hasMore = hasLoadMoreKey(paged.loadMoreKey) && deduped.length > 0;
+        if (hasMore) setStoredCursor(scope + ":" + (page + 1), paged.loadMoreKey);
+        return { cards: deduped, page, has_more: hasMore, card_aspect: "1:1" };
+      }
+
       const isFavorite = tab === "favorite";
       const scope = isFavorite ? "history:favorite" : "history:played";
       const loadMoreKey = page > 1 ? getStoredCursor(scope + ":" + page) : undefined;
@@ -1635,9 +1886,10 @@ async function detailEpisode(eid: string): Promise<WorkDetail> {
   let relatedCards: CatalogCard[] = [];
   let aiBrief = "";
   if (signedUsed && hasCredentials()) {
+    const wantAI = getShowAISummary();
     const [relRes, aiRes] = await Promise.allSettled([
       fetchRelatedEpisodes(eid),
-      fetchAISummaryBrief(eid),
+      wantAI ? fetchAISummaryBrief(eid) : Promise.resolve(""),
     ]);
     if (relRes.status === "fulfilled" && relRes.value) {
       const relList = Array.isArray(relRes.value)
@@ -1645,7 +1897,7 @@ async function detailEpisode(eid: string): Promise<WorkDetail> {
         : extractPaged(relRes.value).items;
       relatedCards = extractEpisodeCardsFromAny(relList);
     }
-    if (aiRes.status === "fulfilled" && aiRes.value) {
+    if (wantAI && aiRes.status === "fulfilled" && aiRes.value) {
       const val = aiRes.value as any;
       aiBrief = typeof val === "string" ? str(val) : str(val?.brief || val?.summary?.brief);
     }
@@ -1728,6 +1980,7 @@ export async function detail(variantID: string): Promise<WorkDetail> {
 
   if (parsed.kind === "ep") return detailEpisode(parsed.id);
   if (parsed.kind === "pod") return detailPodcast(parsed.id);
+  if (parsed.kind === "usr") throw new Error("请查看听友主页");
 
   // Bare 24-hex ID: try episode first, fallback to podcast on error
   try {
@@ -1923,6 +2176,9 @@ export async function episodes(
   if (parsed.kind === "pod") {
     return podcastEpisodesPage(parsed.id, off, lim);
   }
+  if (parsed.kind === "usr") {
+    return { episodes: [], offset: off, limit: lim, total_count: 0, has_more: false };
+  }
 
   // Bare ID: try episode first, fallback to podcast
   try {
@@ -2041,6 +2297,7 @@ async function resolvePlaybackInternal(
 }> {
   const parsed = parseTargetId(token);
   if (!parsed.id) throw new Error("缺少单集播放标识");
+  if (parsed.kind === "usr") throw new Error("该标识为听友主页，无法直接播放");
 
   let eid = parsed.id;
   let fallbackPid = parsed.pid || "";
@@ -2110,6 +2367,8 @@ async function resolvePlaybackInternal(
   }
 
   const lineHeaders = new Map<string, Record<string, string>>();
+  const preferVideo = getPreferVideo();
+  const videoLines: LineOption[] = [];
 
   // 2. Optional video podcast line(s)
   if (anyEp.video && hasCredentials()) {
@@ -2121,20 +2380,29 @@ async function resolvePlaybackInternal(
         const isFirst = i === 0;
         const pidLine = isFirst ? "video" : "video_" + (i + 1);
         const label = cand.label ? "视频播客 · " + cand.label : isFirst ? "视频播客" : "视频播客 " + (i + 1);
-        lines.push({
+        videoLines.push({
           id: pidLine,
           provider_id: pidLine,
           label,
           url: cand.url,
           url_kind: cand.urlKind,
           resolve_required: false,
-          preference_weight: isFirst ? 80 : Math.max(20, 75 - i * 5),
+          preference_weight: isFirst ? (preferVideo ? 110 : 80) : Math.max(20, 75 - i * 5),
           quality: cand.quality || cand.urlKind.toUpperCase(),
         });
         if (cand.headers) lineHeaders.set(pidLine, cand.headers);
       }
     } catch {
       // Never fail audio playback if optional video podcast lookup fails.
+    }
+  }
+
+  if (videoLines.length > 0) {
+    if (preferVideo) {
+      lines.unshift(...videoLines);
+      lines.sort((a, b) => (b.preference_weight || 0) - (a.preference_weight || 0));
+    } else {
+      lines.push(...videoLines);
     }
   }
 
@@ -2229,6 +2497,7 @@ function mapComment(raw: XyzComment): CommentItem | null {
       if (u) images.push(u);
     }
   }
+  const authorUid = str(authorObj.uid);
   const replyCount = num(c.threadReplyCount ?? c.replyCount);
   const item: CommentItem = {
     id,
@@ -2243,7 +2512,7 @@ function mapComment(raw: XyzComment): CommentItem | null {
     pinned: c.pinned === true || undefined,
     is_author: str(c.authorAssociation).toUpperCase() === "PODCASTER" || undefined,
     images: images.length > 0 ? images : undefined,
-    author_id: str(authorObj.uid) || undefined,
+    author_id: authorUid ? (authorUid.startsWith("usr:") ? authorUid : "usr:" + authorUid) : undefined,
   };
 
   if (Array.isArray(c.replies) && c.replies.length > 0) {
@@ -2302,14 +2571,14 @@ export async function comments(
   }
 
   const parsed = parseTargetId(workID);
-  if (!parsed.id || parsed.kind === "pod") {
+  if (!parsed.id || parsed.kind === "pod" || parsed.kind === "usr") {
     return { comments: [], has_more: false };
   }
   const eid = parsed.id;
 
   if (hasCredentials()) {
     try {
-      const res = await fetchPrimaryComments(eid, "HOT", parseCursorValue(cursor));
+      const res = await fetchPrimaryComments(eid, getCommentOrder(), parseCursorValue(cursor));
       const paged = extractPaged<XyzComment>(res);
       const mapped = paged.items
         .map(mapComment)
@@ -2349,7 +2618,7 @@ export async function postComment(
   const content = str(text);
   if (!content) throw new Error("评论内容不能为空");
   const parsed = parseTargetId(workID);
-  if (!parsed.id || parsed.kind === "pod") {
+  if (!parsed.id || parsed.kind === "pod" || parsed.kind === "usr") {
     throw new Error("请在单集页面发表评论");
   }
   try {
@@ -2384,14 +2653,9 @@ export async function interact(workID: string, action: string, on: boolean): Pro
   try {
     if (act === "like") {
       if (parsed.kind === "pod") throw new Error("暂不支持对播客主页点赞");
-      try {
-        await updateEpisodeLike(parsed.id, enabled);
-      } catch (err) {
-        if (enabled && !isAuthError(err)) {
-          await createClap(parsed.id);
-        } else {
-          throw err;
-        }
+      if (parsed.kind === "usr") throw new Error("暂不支持对听友主页点赞");
+      if (enabled) {
+        await createClap(parsed.id, 0);
       }
       const cached = getEpisodeCache(parsed.id);
       if (cached) {
@@ -2402,6 +2666,7 @@ export async function interact(workID: string, action: string, on: boolean): Pro
 
     if (act === "collect") {
       if (parsed.kind === "pod") throw new Error("请使用订阅功能收藏播客");
+      if (parsed.kind === "usr") throw new Error("请使用关注功能关注听友");
       await updateFavorite(parsed.id, enabled);
       const cached = getEpisodeCache(parsed.id);
       if (cached) {
@@ -2411,6 +2676,10 @@ export async function interact(workID: string, action: string, on: boolean): Pro
     }
 
     if (act === "follow") {
+      if (parsed.kind === "usr") {
+        await updateUserRelation(parsed.id, enabled);
+        return;
+      }
       let pid = "";
       if (parsed.kind === "pod") {
         pid = parsed.id;
@@ -2465,21 +2734,21 @@ export async function reportPlayProgress(ev: PlayProgressEvent): Promise<void> {
   const tok = str(ev.episode_token);
   if (tok) {
     const p = parseTargetId(tok);
-    if (p.kind !== "pod" && p.id) {
+    if (p.kind !== "pod" && p.kind !== "usr" && p.id) {
       eid = p.id;
       if (p.pid) pid = p.pid;
     }
   }
   if (!eid && str(ev.episode_id)) {
     const p = parseTargetId(str(ev.episode_id));
-    if (p.kind !== "pod" && p.id) {
+    if (p.kind !== "pod" && p.kind !== "usr" && p.id) {
       eid = p.id;
       if (!pid && p.pid) pid = p.pid;
     }
   }
   if (!eid && str(ev.work_id)) {
     const p = parseTargetId(str(ev.work_id));
-    if (p.kind !== "pod" && p.id) {
+    if (p.kind !== "pod" && p.kind !== "usr" && p.id) {
       eid = p.id;
       if (!pid && p.pid) pid = p.pid;
     }
@@ -2524,11 +2793,7 @@ export async function reportPlayProgress(ev: PlayProgressEvent): Promise<void> {
 
 // ---------- User / Podcast Profile ----------
 
-export async function userProfile(userID: string): Promise<UserProfile> {
-  const parsed = parseTargetId(userID);
-  const pid = parsed.id;
-  if (!pid) throw new Error("缺少播客 ID");
-
+async function loadPodcastProfile(pid: string): Promise<UserProfile> {
   const { podcast: pod } = await loadPodcastMeta(pid);
   const anyPod = pod as any;
   const author = str(anyPod.author);
@@ -2543,6 +2808,221 @@ export async function userProfile(userID: string): Promise<UserProfile> {
     posts: num(anyPod.episodeCount) || 0,
     following: str(anyPod.subscriptionStatus).toUpperCase() === "ON",
   };
+}
+
+async function loadListenerProfile(uid: string): Promise<UserProfile> {
+  requireSignedIn();
+  const [profRes, statsRes] = await Promise.allSettled([
+    fetchUserProfile(uid),
+    fetchUserStats(uid),
+  ]);
+  if (profRes.status === "rejected") {
+    throw wrapAuthError(profRes.reason);
+  }
+  const rawUser = profRes.value as any;
+  const u: XyzUser =
+    rawUser?.user && typeof rawUser.user === "object"
+      ? (rawUser.user as XyzUser)
+      : (rawUser as XyzUser);
+  if (!u || typeof u !== "object") {
+    throw new Error("未找到该小宇宙听友：" + uid);
+  }
+  const stats: XyzUserStats | null =
+    statsRes.status === "fulfilled" && statsRes.value && typeof statsRes.value === "object"
+      ? statsRes.value
+      : null;
+
+  const bio = stripShownotesHtml(str(u.bio));
+  const statsParts: string[] = [];
+  const playedSec = num(stats?.totalPlayedSeconds);
+  if (playedSec > 0) {
+    statsParts.push(`已收听 ${(playedSec / 3600).toFixed(1)} 小时`);
+  }
+  const subCount = num(stats?.subscriptionCount);
+  if (subCount > 0) {
+    statsParts.push(`订阅 ${Math.trunc(subCount)} 档播客`);
+  }
+  const descParts: string[] = [];
+  if (bio) descParts.push(bio);
+  if (statsParts.length > 0) descParts.push(statsParts.join(" · "));
+
+  return {
+    id: "usr:" + uid,
+    name: str(u.nickname) || uid,
+    avatar: pickUserAvatar(u) || undefined,
+    avatar_square: false,
+    location: str(u.ipLoc) || undefined,
+    desc: descParts.join("\n"),
+    follows: num(stats?.followingCount) || 0,
+    fans: num(stats?.followerCount) || 0,
+    posts: num(stats?.subscriptionCount) || 0,
+    following: str(u.relation).toUpperCase() === "FOLLOWING",
+  };
+}
+
+export async function userProfile(userID: string): Promise<UserProfile> {
+  const parsed = parseTargetId(userID);
+  if (!parsed.id) throw new Error("缺少主页 ID");
+
+  if (parsed.kind === "usr") {
+    return loadListenerProfile(parsed.id);
+  }
+  if (parsed.kind === "pod") {
+    return loadPodcastProfile(parsed.id);
+  }
+
+  // Bare ID: try podcast first; if it throws and signed in, fall back to listener profile
+  try {
+    return await loadPodcastProfile(parsed.id);
+  } catch (podErr) {
+    if (hasCredentials()) {
+      try {
+        return await loadListenerProfile(parsed.id);
+      } catch {
+        // Fall through to original podcast error
+      }
+    }
+    throw podErr;
+  }
+}
+
+// ---------- Declarative Settings Schema & Action Handler ----------
+
+export function settingsSchema(): SettingsSchema {
+  const showAI = getShowAISummary();
+  const preferVideo = getPreferVideo();
+  const commentOrder = getCommentOrder();
+  const signedIn = hasCredentials();
+
+  const statusParts: string[] = [signedIn ? "已登录" : "未登录（访客模式）"];
+  statusParts.push("评论：" + COMMENT_ORDER_LABELS[commentOrder]);
+  if (preferVideo) statusParts.push("优先视频播客");
+
+  return {
+    title: "MyXiaoyuzhou 设置",
+    status: statusParts.join(" · "),
+    status_tone: signedIn ? "ok" : "muted",
+    sections: [
+      {
+        id: "playback",
+        title: "播放与详情",
+        fields: [
+          {
+            key: "show_ai_summary",
+            kind: "toggle",
+            label: "单集简介显示 AI 摘要",
+            description: "打开单集详情时在 Shownotes 顶部展示小宇宙 AI 生成的节目摘要",
+            bool_value: showAI,
+            action_id: "show_ai_summary",
+          },
+          {
+            key: "prefer_video",
+            kind: "toggle",
+            label: "优先视频播客线路",
+            description: "单集同时提供音频与视频播客流时，默认优先播放视频线路（仍可在播放器中手动切换）",
+            bool_value: preferVideo,
+            action_id: "prefer_video",
+          },
+        ],
+      },
+      {
+        id: "comments",
+        title: "评论与缓存",
+        fields: [
+          {
+            key: "comment_order",
+            kind: "select",
+            label: "评论默认排序",
+            description: "设置打开单集评论区时的默认排序方式",
+            value: commentOrder,
+            action_id: "comment_order",
+            options: [
+              { value: "HOT", label: "最热评论" },
+              { value: "TIME", label: "最新评论" },
+              { value: "TIMESTAMP", label: "时间点评论" },
+            ],
+          },
+          {
+            key: "clear_cache",
+            kind: "button",
+            label: "清空本地内存缓存",
+            description: "清除已缓存的单集、播客、分页游标与待听队列数据",
+            button_label: "清空缓存",
+            action_id: "clear_cache",
+          },
+        ],
+      },
+    ],
+  };
+}
+
+export function callAction(
+  actionId: string,
+  payload?: Record<string, string>,
+): ActionResult {
+  const data = payload || {};
+  const act = str(actionId || data.key).toLowerCase();
+
+  if (act === "show_ai_summary" || act === "set_show_ai_summary" || act === "toggle_show_ai_summary") {
+    const rawVal =
+      data.value !== undefined
+        ? data.value
+        : data.bool_value !== undefined
+          ? data.bool_value
+          : data.enabled !== undefined
+            ? data.enabled
+            : undefined;
+    const next = rawVal !== undefined ? parseBoolPayload(rawVal) : !getShowAISummary();
+    setShowAISummary(next);
+    return {
+      message: next ? "已开启单集简介 AI 摘要显示" : "已关闭单集简介 AI 摘要显示",
+      reload: false,
+      schema: settingsSchema(),
+    };
+  }
+
+  if (act === "prefer_video" || act === "set_prefer_video" || act === "toggle_prefer_video") {
+    const rawVal =
+      data.value !== undefined
+        ? data.value
+        : data.bool_value !== undefined
+          ? data.bool_value
+          : data.enabled !== undefined
+            ? data.enabled
+            : undefined;
+    const next = rawVal !== undefined ? parseBoolPayload(rawVal) : !getPreferVideo();
+    setPreferVideo(next);
+    return {
+      message: next ? "已开启优先播放视频播客线路" : "已恢复默认优先播放音频线路",
+      reload: false,
+      schema: settingsSchema(),
+    };
+  }
+
+  if (act === "comment_order" || act === "set_comment_order") {
+    const rawOrder = str(data.value ?? data.comment_order).toUpperCase();
+    if (rawOrder && rawOrder !== "HOT" && rawOrder !== "TIME" && rawOrder !== "TIMESTAMP") {
+      throw new Error("不支持的评论排序方式：" + rawOrder);
+    }
+    const next = normalizeCommentOrder(rawOrder || "HOT");
+    setCommentOrder(next);
+    return {
+      message: "评论默认排序已切换为：" + COMMENT_ORDER_LABELS[next],
+      reload: false,
+      schema: settingsSchema(),
+    };
+  }
+
+  if (act === "clear_cache") {
+    clearCaches();
+    return {
+      message: "已清空本地缓存",
+      reload: true,
+      schema: settingsSchema(),
+    };
+  }
+
+  throw new Error("未识别的小宇宙设置操作：" + actionId);
 }
 
 // ---------- Auth & QR Login Hooks ----------

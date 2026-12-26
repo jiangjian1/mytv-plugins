@@ -337,10 +337,10 @@
       "name": "MyXiaoyuzhou",
       "label": "小宇宙",
       "labelEn": "Xiaoyuzhou",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "author": "MyDouyin Official",
-      "description": "小宇宙播客客户端：发现推荐、编辑精选、最热/锋芒/新星榜、19 个播客分类、订阅更新与我的订阅、单集与播客搜索、shownotes 与 AI 摘要、评论互动、云端播放进度同步，支持扫码/网页/Cookie 登录与未登录直开分享链接",
-      "descriptionEn": "Xiaoyuzhou podcast client: discovery feeds, editor picks, Top Charts, 19 categories, subscription inbox and library, podcast & episode search, shownotes & AI summaries, comments, interactions, cloud playback sync, QR/Web/Cookie sign-in, and guest share-link playback",
+      "description": "小宇宙播客客户端：发现推荐、编辑精选、最热/锋芒/新星榜、19 个播客分类、订阅更新与我的订阅、待听队列/收听历史/收藏/已听完/已购节目、单集与播客搜索、shownotes 与 AI 摘要、评论排序与互动、听友与播客主页、云端播放进度同步，支持扫码/网页/Cookie 登录与未登录直开分享链接",
+      "descriptionEn": "Xiaoyuzhou podcast client: discovery feeds, editor picks, Top Charts, 19 categories, subscription inbox and library (playlist queue, played, favorites, finished, purchased), podcast & episode search, shownotes & AI summaries, sortable comments, listener & podcast profiles, cloud playback sync, QR/Web/Cookie sign-in, and guest share-link playback",
       "group": "read_listen",
       "accentColor": "#27B5E8",
       "capabilities": [
@@ -355,7 +355,8 @@
         "interact",
         "play_progress",
         "qr_login",
-        "cookie_auth"
+        "cookie_auth",
+        "settings"
       ],
       "tags": [
         "官方精选",
@@ -374,8 +375,8 @@
         "Comments"
       ],
       "iconUrl": "https://raw.githubusercontent.com/margbug01/mydouyin-plugins/main/plugins/xiaoyuzhou/icon.png",
-      "downloadUrl": "https://raw.githubusercontent.com/margbug01/mydouyin-plugins/main/dist/xiaoyuzhou-0.1.0.mdp",
-      "sha256": "b69aaf6274b9d3a83ab0f26323b8ba67260deac24eeebdc24e99802820ec6b90",
+      "downloadUrl": "https://raw.githubusercontent.com/margbug01/mydouyin-plugins/main/dist/xiaoyuzhou-0.1.1.mdp",
+      "sha256": "4acfbf812b128283ca35ba376635374abc6472115675549cdce40dfbc6fe7f89",
       "official": true
     },
     {
