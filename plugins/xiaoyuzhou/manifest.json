@@ -1,6 +1,6 @@
 {
   "id": "xiaoyuzhou",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "apiVersion": 2,
   "name": "MyXiaoyuzhou",
   "label": "小宇宙",
@@ -50,6 +50,7 @@
     "search",
     "suggest",
     "audio",
+    "transcript",
     "comments",
     "comment_post",
     "interact",

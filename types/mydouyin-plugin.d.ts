@@ -181,6 +181,17 @@ export interface EpisodeItem {
 	playback_count?: number;
 }
 
+export interface TranscriptSegment {
+	start_ms: number;
+	end_ms?: number;
+	text: string;
+}
+
+export interface TranscriptResult {
+	segments: TranscriptSegment[];
+	vendor?: string;
+}
+
 export interface EpisodePage {
 	episodes: EpisodeItem[];
 	offset: number;
@@ -347,6 +358,7 @@ export interface PluginHooks {
 	resolveEpisode?(episodeToken: string): Promise<EpisodeResolve>;
 	resolveLine?(ticket: string): Promise<LineOption>;
 	resolvePlayable?(episodeToken: string, preferredProviderId: string): Promise<ResolvedStream>;
+	transcript?(episodeToken: string): Promise<TranscriptResult>;
 	danmaku?(episodeId: string, emitBatch?: (batch: DanmakuItem[]) => boolean | void): Promise<DanmakuItem[]>;
 	emojis?(): Promise<Record<string, string>> | Record<string, string>;
 	comments?(workId: string, cursor: string, rootCommentId: string, replyCursor: string): Promise<CommentPage>;

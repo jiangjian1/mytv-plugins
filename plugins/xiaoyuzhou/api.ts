@@ -104,6 +104,9 @@ export interface XyzEpisode {
     source?: { mode?: string; url?: string };
   };
   enclosure?: { url?: string };
+  transcript?: { mediaId?: string } | null;
+  transcriptMediaId?: string;
+  isTranscriptEnabled?: boolean;
   isPrivateMedia?: boolean;
   payType?: string;
   isFinished?: boolean;
@@ -165,6 +168,13 @@ export interface XyzCategory {
   name: string;
   icon?: XyzPicture | string;
   image?: XyzPicture;
+}
+
+export interface XyzTranscriptMeta {
+  key?: string;
+  transcriptUrl?: string;
+  highlightUrl?: string;
+  vendorDeclaration?: string;
 }
 
 export interface XyzPlaybackProgress {
@@ -1526,6 +1536,37 @@ export async function fetchEpisode(eid: string): Promise<XyzEpisode> {
     "/v1/episode/get?eid=" + encodeURIComponent(eid),
   );
   return (res?.data ?? res) as XyzEpisode;
+}
+
+// Official timed transcript metadata: { key, highlightUrl, transcriptUrl, vendorDeclaration }.
+// Requires an authenticated x-jike-access-token session.
+export async function fetchEpisodeTranscriptMeta(
+  eid: string,
+  mediaId: string,
+): Promise<XyzTranscriptMeta> {
+  const res = await apiRequest<any>("POST", "/v1/episode-transcript/get", {
+    eid,
+    mediaId,
+  });
+  return (res?.data ?? res) as XyzTranscriptMeta;
+}
+
+// transcript-highlight.xyzcdn.net enforces a UA whitelist and rejects generic
+// browser/fetch UAs with 403 ("denied by UA ACL"), so send the official app UA.
+export async function fetchEpisodeTranscriptJSON(
+  url: string,
+): Promise<unknown> {
+  const resp = await fetch(url, {
+    method: "GET",
+    headers: {
+      "User-Agent": APP_UA,
+      Accept: "*/*",
+    },
+  });
+  if (!resp.ok) {
+    throw new Error(`下载小宇宙逐字稿失败 (HTTP ${resp.status})`);
+  }
+  return (await resp.json()) as unknown;
 }
 
 export async function fetchEpisodesByIds(eids: string[]): Promise<XyzEpisode[]> {

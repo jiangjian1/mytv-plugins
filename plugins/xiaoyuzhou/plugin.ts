@@ -1,6 +1,6 @@
 // plugin.ts — 小宇宙（MyXiaoyuzhou）播客插件入口。
 // 实现 MyDouyin 插件契约：homeFeed / browseCatalog / suggest / detail / episodes /
-// resolveEpisode / resolvePlayable / comments / postComment / interact /
+// resolveEpisode / resolvePlayable / transcript / comments / postComment / interact /
 // reportPlayProgress / userProfile / authStatus / importCookie / logout /
 // qrStart / qrPoll / settingsSchema / callAction。
 
@@ -35,6 +35,8 @@ import {
   fetchEpisode,
   fetchEpisodesByIds,
   fetchEpisodeVideoPlayback,
+  fetchEpisodeTranscriptMeta,
+  fetchEpisodeTranscriptJSON,
   fetchFavoriteEpisodes,
   fetchFinishedEpisodes,
   fetchInbox,
@@ -198,6 +200,17 @@ interface EpisodePage {
   has_more: boolean;
 }
 
+interface TranscriptSegment {
+  start_ms: number;
+  end_ms?: number;
+  text: string;
+}
+
+interface TranscriptResult {
+  segments: TranscriptSegment[];
+  vendor?: string;
+}
+
 interface LineOption {
   id: string;
   provider_id: string;
@@ -358,6 +371,8 @@ const EPOCH_KV_KEY = "__xyz_cache_epoch";
 const KV_PREF_COMMENT_ORDER = "xyz:pref:comment_order";
 const KV_PREF_SHOW_AI_SUMMARY = "xyz:pref:show_ai_summary";
 const KV_PREF_PREFER_VIDEO = "xyz:pref:prefer_video";
+const transcriptCache = new Map<string, TranscriptResult>();
+const MAX_TRANSCRIPT_CACHE = 8;
 
 type CommentOrder = "HOT" | "TIME" | "TIMESTAMP";
 
@@ -1988,6 +2003,81 @@ export async function detail(variantID: string): Promise<WorkDetail> {
   } catch {
     return await detailPodcast(parsed.id);
   }
+}
+
+// ---------- Official Transcript ----------
+
+// transcript accepts a variant ID ("ep:<eid>"), an episode token
+// ("ep:<eid>:<pid>"), a bare eid, or a xiaoyuzhoufm.com episode URL.
+export async function transcript(
+  episodeToken: string,
+): Promise<TranscriptResult> {
+  const rawTarget = str(episodeToken);
+  const parsed = parseTargetId(rawTarget);
+  let eid = parsed.kind === "ep" ? parsed.id : "";
+  if (!/^[0-9a-f]{24}$/i.test(eid)) {
+    const m = /([0-9a-f]{24})/i.exec(rawTarget);
+    eid = m ? m[1] : "";
+  }
+  if (!eid) throw new Error("缺少单集 ID，无法获取逐字稿");
+  if (!hasCredentials()) {
+    throw new Error("登录小宇宙后可查看官方逐字稿");
+  }
+
+  const { episode: ep } = await loadEpisodeMeta(eid);
+  const anyEp = ep as any;
+  const mediaId = str(anyEp.transcriptMediaId || anyEp.transcript?.mediaId);
+  const vendorFallback = str((ep as any).vendorDeclaration) || undefined;
+  if (!mediaId) return { segments: [] };
+
+  const cacheKey = eid + ":" + mediaId;
+  const cached = transcriptCache.get(cacheKey);
+  if (cached) return cached;
+
+  const meta = await fetchEpisodeTranscriptMeta(eid, mediaId);
+  const vendor = str(meta?.vendorDeclaration) || vendorFallback;
+  const url = str(meta?.highlightUrl || meta?.transcriptUrl);
+  if (!str(meta?.key) || !url) {
+    return { segments: [], vendor };
+  }
+
+  const raw = (await fetchEpisodeTranscriptJSON(url)) as any;
+  const list: any[] = Array.isArray(raw)
+    ? raw
+    : Array.isArray(raw?.data)
+      ? raw.data
+      : [];
+  const segments: TranscriptSegment[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i] || {};
+    const text = str(item.text).trim();
+    if (!text) continue;
+    const startMs = Math.max(
+      0,
+      Math.round(num(item.startMs ?? item.start) || 0),
+    );
+    let endMs = Math.round(num(item.endMs ?? item.end) || 0);
+    if (endMs <= startMs) {
+      const next = list[i + 1];
+      const nextStart = next
+        ? Math.round(num(next.startMs ?? next.start) || 0)
+        : 0;
+      if (nextStart > startMs) endMs = nextStart;
+    }
+    segments.push({
+      start_ms: startMs,
+      end_ms: endMs > startMs ? endMs : undefined,
+      text,
+    });
+  }
+
+  const result: TranscriptResult = { segments, vendor };
+  transcriptCache.set(cacheKey, result);
+  if (transcriptCache.size > MAX_TRANSCRIPT_CACHE) {
+    const oldest = transcriptCache.keys().next().value;
+    if (oldest) transcriptCache.delete(oldest);
+  }
+  return result;
 }
 
 // ---------- Episodes ----------
